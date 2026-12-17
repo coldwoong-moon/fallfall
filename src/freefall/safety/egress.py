@@ -27,13 +27,13 @@ from urllib.parse import urlsplit
 
 from ..config import Config, _is_loopback, split_spec
 
-# Deciders that never call out: the offline keyword check and the test fake.
-OFFLINE_DECIDERS = frozenset({"local", "heuristic", "none", "fake"})
+# Deciders that never call out: the offline keyword check, compute, and the test fake.
+OFFLINE_DECIDERS = frozenset({"local", "heuristic", "none", "fake", "compute"})
 # Providers that replay a script and send nothing anywhere.
 OFFLINE_PROVIDERS = frozenset({"fake"})
 # Vendors that talk to a server the user runs: local only when its configured
 # address is loopback (Config.base_url, which the user config sets).
-SELF_HOSTED = frozenset({"openai-compatible", "ollama", "lmstudio", "vllm", "nemotron"})
+SELF_HOSTED = frozenset({"openai-compatible", "ollama", "lmstudio", "vllm", "nemotron", "kev"})
 
 
 def _loopback_server(cfg: Config, vendor: str) -> bool:
@@ -41,8 +41,8 @@ def _loopback_server(cfg: Config, vendor: str) -> bool:
         url = cfg.base_url(vendor)
     except ValueError:
         return False
-    if not url and vendor == "nemotron":
-        url = "http://127.0.0.1:8000/v1"  # decide/nemotron.py's default
+    if not url and vendor in ("nemotron", "kev"):
+        url = "http://127.0.0.1:8000/v1"  # decide/nemotron.py and decide/kev.py default
     return _is_loopback(urlsplit(url).hostname)
 
 
@@ -52,6 +52,8 @@ def is_local(kind: str, spec: str, cfg: Config) -> bool:
     if kind == "decider":
         if vendor in OFFLINE_DECIDERS:
             return True
+        if vendor == "cascade":
+            return (not rest) or rest == "compute" or is_local("decider", rest, cfg)
         if vendor == "structured":  # structured:<provider spec>
             return bool(rest) and is_local("provider", rest, cfg)
         return vendor in SELF_HOSTED and _loopback_server(cfg, vendor)
@@ -134,6 +136,11 @@ def check(kind: str, spec: object, cfg: Config) -> str:
     allowed = [s for s in configured(kind, cfg) if isinstance(s, str) and s.strip()]
     if any(_same(spec, a) for a in allowed) or is_local(kind, spec, cfg):
         return spec
+    if kind == "decider":
+        vendor, rest = split_spec(spec)
+        if vendor == "cascade" and rest and rest != "compute" and split_spec(rest)[0] != "cascade":
+            check("decider", rest, cfg)
+            return spec
     setting = "allowed_deciders" if kind == "decider" else "allowed_providers"
     raise ValueError(
         f"{kind} {spec!r} is not allowed: a caller can choose only {', '.join(repr(a) for a in allowed)}"

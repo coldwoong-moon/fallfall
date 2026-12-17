@@ -2,12 +2,15 @@
 
 Specs:
   local                          offline heuristics (default, no network)
+  compute                        calibrated local ML decider (0 tokens)
+  cascade[:<fallback>]           ComputeDecider first, escalate uncertain to <fallback>
   openai:gpt-6-luna              OpenAI Decisions API
   structured:<provider spec>     JSON answers from any provider, e.g.
                                  structured:openrouter:google/gemini-2.5-flash
   jev[:<model>]                  TypeSafe Jev (optional)
   jev:openrouter:<model>         Jev through OpenRouter's Decisions API,
                                  e.g. jev:openrouter:typesafe/jev-1.14
+  kev[:<model>]                  open-weight Kev System-1 server (text only)
   nemotron[:<model>]             NVIDIA Nemotron 3.5 Decision on your own
                                  vLLM or SGLang server (text only, no key)
 """
@@ -26,6 +29,8 @@ DECIDERS: dict[str, str] = {
     "local": "local",
     "heuristic": "local",
     "none": "local",
+    "compute": "compute",
+    "cascade": "cascade",
     "fake": "fake",
     "openai": "openai_decisions",
     "openai-decisions": "openai_decisions",
@@ -33,6 +38,7 @@ DECIDERS: dict[str, str] = {
     "structured": "structured",
     "jev": "jev",
     "typesafe": "jev",
+    "kev": "kev",
     "nemotron": "nemotron",
 }
 

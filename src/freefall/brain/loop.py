@@ -23,6 +23,7 @@ from ..act.focus import FrontApp, bring_to_front
 from ..act.mapping import Mapping
 from ..clock import ActionTiming, SessionClock
 from .. import draw
+from ..ax_compute import AXActionResolver
 from ..commands import (
     GUIDE_VERBS,
     MAX_LABEL_CHARS,
@@ -212,6 +213,9 @@ class BrainConfig:
     # the system, reach another app or copy the whole screen. Refused here
     # like Background's, with the rest of that turn.
     private_drive: bool = False
+    # Tier-1 local compute AX action resolution before invoking the planner LLM.
+    compute_fastpath: bool = False
+    compute_min_confidence: float = 0.84
 
 
 # macOS chords loginwindow handles even when posted to one app's process
@@ -510,6 +514,7 @@ class Brain:
         # right after an action: a video, a ticker, an animated ad.
         self._changing_areas: list[list[int]] = []
         self._repeat_blocked: list[str] = []  # display lines for the stuck result
+        self.ax_resolver = AXActionResolver(min_confidence=self.cfg.compute_min_confidence)
 
     # ------------------------------------------------------------------ utils
     def _log(self, type_: str, **fields) -> None:
@@ -1469,7 +1474,8 @@ class Brain:
             if cmd.verb in draw.ALL_DRAW_VERBS:
                 self.draw_budget.release(cmd)  # not on screen: its kept slot is free
             self.feedback.append(f"{cmd.as_written} failed: {res.error}")
-            self._stop_on_refused(cmd, f"{cmd.verb} failed: {res.error}")
+            if not (res.error == "stale_target" and timing.extra.get("compute_fastpath")):
+                self._stop_on_refused(cmd, f"{cmd.verb} failed: {res.error}")
         self._finish_timing(timing)
 
     def _stop_on_refused(self, cmd: Command, why: str) -> None:
@@ -2239,6 +2245,77 @@ class Brain:
         Guide); AgentActing when another run holds it."""
         return acting() if not self.cfg.dry_run and not self.cfg.guide else nullcontext()
 
+    async def _try_compute_fastpath(self, task: str, first: Frame) -> RunResult | None:
+        if not self.cfg.compute_fastpath or self.cfg.guide or self.elements is None:
+            return None
+        if (why := await self._wait_frames()) is not None:
+            return RunResult("error", error=f"the app stopped sending the screen: {why}")
+        frame = self.ring.newest() or first
+        table = await self.elements.wait_for(frame.seq, frame.width, frame.height)
+        if table is None or table.frame_seq < frame.seq or not table.fits(frame.width, frame.height):
+            return None
+        resolved = self.ax_resolver.resolve(
+            task,
+            table,
+            pointer=self._cursor_px(frame),
+            frame_size=(frame.width, frame.height),
+        )
+        if resolved is None:
+            return None
+
+        self.table = table
+        self._client_stale = False
+        self._planned_held = set(self.gate.held)
+        self._plan_app = await self.front_bundle()
+        self._turn_mutated = False
+        self._inspected = self._showed = self._refused_turn = False
+        self._turn_verbs = set()
+        self._turn_actions, self._repeat_blocked = [], []
+        self._log(
+            "compute_fastpath",
+            confidence=round(resolved.confidence, 3),
+            margin=round(resolved.margin, 3),
+            commands=len(resolved.commands),
+        )
+        self.print(f"compute fast-path (conf={resolved.confidence:.2f}, margin={resolved.margin:.2f})")
+        for idx, cmd in enumerate(resolved.commands, 1):
+            now = self.clock.now()
+            timing = ActionTiming(0, idx, cmd.raw, frame.t, now, now, now, now)
+            timing.extra["compute_fastpath"] = True
+            await self._dispatch(cmd, timing, frame)
+            err = timing.extra.get("error")
+            verdict = timing.extra.get("verdict")
+            if err == "stale_target" and not self.killswitch.stopped:
+                self.ax_resolver.bandit.update(resolved.features, 0.0)
+                if idx == 1:
+                    self.timings.clear()
+                    self.confirmed.clear()
+                self._refused_turn = False
+                self.interrupted.clear()
+                return None
+            if self.killswitch.stopped or verdict == "deny" or err:
+                self.ax_resolver.bandit.update(resolved.features, 0.0)
+                await self._let_go_before_exit("compute_fastpath stopped")
+                released = self.executor.release_all()
+                if released:
+                    self.print(f"released held input: {' '.join(e.describe() for e in released)}")
+                summary = self.killswitch.reason or err or "stopped"
+                for t in self.timings:
+                    self._log("timing", **t.to_dict())
+                self._log("run_done", status="stopped", summary=summary, turns=0, commands=idx, error=err)
+                return RunResult("stopped", summary, turns=0, commands=idx, timings=self.timings)
+
+        self.ax_resolver.bandit.update(resolved.features, 1.0)
+        await self._let_go_before_exit("run ended: done")
+        released = self.executor.release_all()
+        if released:
+            self.print(f"released held input: {' '.join(e.describe() for e in released)}")
+        summary = f"resolved locally by compute ({resolved.confidence:.2f})"
+        for t in self.timings:
+            self._log("timing", **t.to_dict())
+        self._log("run_done", status="done", summary=summary, turns=0, commands=len(resolved.commands), error=None)
+        return RunResult("done", summary, turns=0, commands=len(resolved.commands), timings=self.timings)
+
     async def _run(self, task: str) -> RunResult:
         self.task = task
         start = self.clock.now()
@@ -2256,6 +2333,8 @@ class Brain:
             )
         utterance = self.transcript[-1] if self.transcript else task
         await self.ground_target(utterance, self.ring.newest() or first)
+        if (fast_result := await self._try_compute_fastpath(task, first)) is not None:
+            return fast_result
         result = RunResult("max_turns")
         turn = 0
         reread = False  # this turn was already planned again after an unreadable reply (#1060)

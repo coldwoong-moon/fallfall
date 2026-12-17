@@ -919,6 +919,7 @@ class Session:
                 # draws (capability `draw`) gets shapes, cards and ink.
                 draw="draw" in self.capabilities and not self.local,
                 draw_visible="draw.visible" in self.capabilities and not self.local,
+                compute_fastpath=cfg.compute_fastpath,
             ),
         )
         if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":
@@ -1567,7 +1568,9 @@ class Session:
                 fps=self.cfg.fps,
                 max_edge=self.cfg.max_edge,
                 jpeg_quality=self.cfg.jpeg_quality,
-                gate=ChangeGate(self.cfg.change_threshold, self.cfg.heartbeat_s),
+                gate=ChangeGate(
+                    self.cfg.change_threshold, self.cfg.heartbeat_s, dynamic_mask=self.cfg.dynamic_frame_mask
+                ),
             ).start()
         if self.local and op in ("act", "decide") and not await self.ring.wait_first():
             raise ValueError("no screen frame")

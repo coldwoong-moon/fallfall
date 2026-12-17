@@ -115,6 +115,10 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         # Sent as-is to OpenAI-compatible servers: on a paid endpoint a higher
         # effort bills more reasoning tokens, so a cloned repo may not raise it.
         "reasoning_effort",
+        # Local compute cascade / fast-path / capture masking controls.
+        "cascade_threshold",
+        "compute_fastpath",
+        "dynamic_frame_mask",
     }
 )
 
@@ -187,6 +191,7 @@ class Config:
     jpeg_quality: int = 70
     change_threshold: float = 1.5  # mean abs diff (0..255) on a small gray thumbnail
     heartbeat_s: float = 2.0  # keep a frame at least this often even if unchanged
+    dynamic_frame_mask: bool = False  # suppress persistent animated-tile noise (ads/video)
     ring_size: int = 8
     display: int = 0  # 0 = display under the cursor, else CGDirectDisplayID index (1-based)
     exclude_bundle_ids: list[str] = field(default_factory=list)
@@ -201,6 +206,8 @@ class Config:
     frames_per_turn: int = 1
     app_response_timeout_s: float = 1.5
     coordinate_space: str = "auto"  # how the planner writes X Y: auto (per provider) | pixels | norm1000
+    cascade_threshold: float = 0.80  # calibrated confidence cutoff in CascadeDecider
+    compute_fastpath: bool = False  # Tier-1 local AX action resolution before planner
 
     # safety
     risk_threshold: float = 0.6  # normalized 0..1; at or above needs confirmation
@@ -533,6 +540,10 @@ def load_config(path: str | Path | None = None, overrides: dict[str, Any] | None
         )
     if cfg.frames_per_turn < 1:
         raise ConfigError("frames_per_turn must be at least 1 (check FREEFALL_FRAMES_PER_TURN or the config file)")
+    if not 0.0 <= cfg.cascade_threshold <= 1.0:
+        raise ConfigError(
+            "cascade_threshold must be between 0.0 and 1.0 (check FREEFALL_CASCADE_THRESHOLD or the config file)"
+        )
     early = str(cfg.stt_early or "auto").strip().lower()
     if early not in ("auto", "on", "off"):
         raise ConfigError(

@@ -25,8 +25,13 @@ CONFIGURED_ONLY = {"groq"}
 
 @pytest.mark.parametrize("vendor", sorted(set(VENDORS) | set(DECIDERS) | set(LIVE_VENDORS) | STT_VENDORS))
 def test_every_spec_name_reads_a_known_key(vendor):
-    # structured:<provider spec> reads the key of the provider it wraps.
-    model = "openai-responses:gpt-5.4-mini" if vendor == "structured" else "some-model"
+    # structured:<provider spec> and cascade:<decider spec> read the key of what they wrap.
+    if vendor == "structured":
+        model = "openai-responses:gpt-5.4-mini"
+    elif vendor == "cascade":
+        model = "openai:gpt-6-luna"
+    else:
+        model = "some-model"
     key = _key_vendor(f"{vendor}:{model}")
     assert key is None or key in DEFAULT_KEY_ENVS or vendor in CONFIGURED_ONLY, (vendor, key)
 

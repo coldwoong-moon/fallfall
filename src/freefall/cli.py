@@ -66,7 +66,9 @@ def _key_vendor(spec: str) -> str | None:
         "local",
         "heuristic",
         "none",
+        "compute",
         "fake",
+        "kev",
         "nemotron",
         "ollama",
         "lmstudio",
@@ -80,6 +82,8 @@ def _key_vendor(spec: str) -> str | None:
         "whisper",
     }:
         return None
+    if vendor == "cascade":
+        return _key_vendor(rest) if rest and rest != "compute" else None
     if vendor == "structured":
         return _key_vendor(rest)
     if vendor in {"jev", "typesafe"} and rest.startswith("openrouter:"):
@@ -790,7 +794,7 @@ async def _run_async(args, cfg: Config) -> int:
         fps=cfg.fps,
         max_edge=cfg.max_edge,
         jpeg_quality=cfg.jpeg_quality,
-        gate=ChangeGate(cfg.change_threshold, cfg.heartbeat_s),
+        gate=ChangeGate(cfg.change_threshold, cfg.heartbeat_s, dynamic_mask=cfg.dynamic_frame_mask),
         on_capture_lost=capture_lost,
     )
     unit = "px" if sys.platform == "win32" else "pt"
@@ -840,6 +844,7 @@ async def _run_async(args, cfg: Config) -> int:
             language=cfg.stt_language,
             dry_run=not live,
             show_events=not args.quiet,
+            compute_fastpath=cfg.compute_fastpath,
         ),
     )
 
