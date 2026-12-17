@@ -21,9 +21,11 @@ from ..audio.local_speech import LocalSpeechError, is_local
 from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, voice_stays_local
 from ..audio.utterance import clean_transcript, heard_speech, is_stop
+from ..ax_compute import ContextualActionBandit
 from ..brain import BrainConfig
 from ..brain.prompt import BACKGROUND_HINT
 from ..commands import PIXELS
+from ..compute_store import BanditStore, ParametricActionCache
 from ..config import split_spec
 from ..platforms import PLATFORMS, resolve_platform  # `platform` in session.create (platforms.py)
 from ..capture.ring import FrameRing
@@ -344,6 +346,13 @@ class Session:
         self.last_scroll = None  # (brain clock, dx, dy) of the last scroll that ran: "again"
         self.request_pointer = None  # {x, y} global points sent with the current request
         self.telemetry = None  # also set by the bench for planner runs
+        self.bandit_store = (
+            BanditStore.in_data_dir(cfg.data_dir)
+            if (getattr(cfg, "compute_fastpath", False) and getattr(cfg, "data_dir", ""))
+            else None
+        )
+        self.compute_bandit = self.bandit_store.load() if self.bandit_store is not None else ContextualActionBandit()
+        self.action_cache = ParametricActionCache()
         if getattr(cfg, "log_sessions", False):
             from ..telemetry import Telemetry
 
@@ -901,6 +910,9 @@ class Session:
             telemetry=self.telemetry,
             frames_held=lambda: self.frames_held,
             frame_ready=lambda f: self.frame_hold(f) is None and (self.fresh_after is None or f.t > self.fresh_after),
+            bandit=self.compute_bandit,
+            action_cache=self.action_cache,
+            bandit_store=self.bandit_store,
             config=BrainConfig(
                 dry_run=self.mode == "dry-run",
                 max_turns=cfg.turns_for(self.mode),

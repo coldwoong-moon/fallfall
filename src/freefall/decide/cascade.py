@@ -33,9 +33,15 @@ class CascadeStats:
     remote_calls: int = 0
     remote_calls_saved: int = 0
     estimated_tokens_saved: int = 0
+    preflight_turns_saved: int = 0
+    teacher_agreements: int = 0
+    teacher_disagreements: int = 0
+    local_ms_total: float = 0.0
 
 
 class CascadeDecider:
+    supports_local_preflight = True
+
     def __init__(
         self,
         fallback: Decider | None = None,
@@ -43,11 +49,13 @@ class CascadeDecider:
         threshold: float = 0.80,
         risk_threshold: float = 0.60,
         local: ComputeDecider | None = None,
+        online_calibrate: bool = True,
     ):
         self.local = local or ComputeDecider()
         self.fallback = fallback
         self.threshold = float(threshold)
         self.risk_threshold = float(risk_threshold)
+        self.online_calibrate = bool(online_calibrate)
         self.stats = CascadeStats()
         self.text_only = True if fallback is None else bool(getattr(fallback, "text_only", False))
         self.name = f"cascade:{getattr(fallback, 'name', 'remote')}" if fallback is not None else "cascade:compute"
@@ -64,6 +72,21 @@ class CascadeDecider:
                 return False
         return (ans.confidence or 0.0) < self.threshold
 
+    async def decide_local_only(
+        self,
+        questions: list[Question],
+        *,
+        text: str = "",
+        images: Sequence[Frame] = (),
+        state: dict | None = None,
+    ) -> list[Answer]:
+        """Run Tier-2 local ComputeDecider only without calling `fallback`."""
+        if not questions:
+            return []
+        answers = await self.local.decide(questions, text=text, images=images, state=state)
+        self.stats.local_ms_total += sum(float(a.latency_ms or 0.0) for a in answers)
+        return answers
+
     async def decide(
         self,
         questions: list[Question],
@@ -76,6 +99,7 @@ class CascadeDecider:
             return []
         local_answers = await self.local.decide(questions, text=text, images=images, state=state)
         self.stats.total_questions += len(questions)
+        self.stats.local_ms_total += sum(float(a.latency_ms or 0.0) for a in local_answers)
 
         if self.fallback is None:
             self.stats.local_resolved += len(questions)
@@ -113,6 +137,19 @@ class CascadeDecider:
             if idx in pending_idx:
                 rem = by_name.get(q.name)
                 if rem is not None:
+                    loc = local_answers[idx]
+                    if (
+                        q.kind == "predicate"
+                        and q.name != "risk"
+                        and loc.probability is not None
+                        and rem.probability is not None
+                    ):
+                        if (loc.probability >= 0.5) == (rem.probability >= 0.5):
+                            self.stats.teacher_agreements += 1
+                        else:
+                            self.stats.teacher_disagreements += 1
+                        if self.online_calibrate:
+                            self.local.apply_calibration_feedback(q.name, loc.probability, rem.probability)
                     merged.append(rem)
             else:
                 merged.append(local_answers[idx])

@@ -33,6 +33,20 @@ _MULTI_STEP = re.compile(
     r"\b(and\s+then|then|until|after|before|if|while|when|unless)\b|[;\n\r]",
     re.I,
 )
+_MULTI_STEP_KO = re.compile(
+    r"(?:입력|적어|넣어|클릭|눌러|누르|선택|포커스|열어|검색|저장|삭제)(?:하고(?:\s*나서)?|\s*한\s*뒤|\s*후에?)\s+"
+)
+_CHAIN_UNSAFE = re.compile(
+    r"\b(until|after|before|if|while|when|unless|check|verify|wait|inspect)\b|[;\n\r]",
+    re.I,
+)
+_CHAIN_EN = re.compile(
+    r"^(?P<first>.+?)\s*(?:,\s*)?(?:and\s+then|then|and)\s+(?P<second>(?:click|press|tap|select|choose|hit)\s+.+)$",
+    re.I,
+)
+_CHAIN_KO = re.compile(
+    r"^(?P<first>.+?(?:입력|선택|포커스))(?:하고(?:\s*나서)?|\s*후에?|\s*한\s*뒤)\s+(?P<second>.+?(?:클릭|눌러|누르|선택)(?:줘|주세요|해\s*줘|해줘|해)?)$"
+)
 _POLITE_PREFIX = re.compile(
     r"^(?:please\s+|hey\s+freefall[,\s]+|freefall[,\s]+|can\s+you\s+|could\s+you\s+|would\s+you\s+)+",
     re.I,
@@ -47,6 +61,9 @@ _SEARCH_KO = re.compile(r"^(.+?)\s*(?:을|를)?\s*검색(?:해\s*줘|해줘|해|
 _TYPE_INTO = re.compile(
     r"^(?:type|enter|write|fill|put)\s+(.+?)\s+(?:in|into|inside)\s+(?:the\s+)?(.+?)(?:\s+(?:field|box|input))?$",
     re.I,
+)
+_TYPE_INTO_KO = re.compile(
+    r"^(?:the\s+)?(.+?)(?:\s*(?:필드|입력창|검색창|창))?(?:에|에서)\s+(.+?)\s*(?:을|를)?\s*(?:입력|적어|넣어)(?:줘|주세요|해\s*줘|해줘|해)?$"
 )
 _FOCUS_INTENT = re.compile(
     r"^(?:focus(?:\s+on)?|select\s+field)\s+(?:the\s+)?(.+?)$",
@@ -116,7 +133,7 @@ def parse_intent(request: str) -> ParsedIntent | None:
     if not isinstance(request, str):
         return None
     raw = request.strip()
-    if not raw or len(raw) > 240 or _MULTI_STEP.search(raw):
+    if not raw or len(raw) > 240 or _MULTI_STEP.search(raw) or _MULTI_STEP_KO.search(raw):
         return None
     # Defer "Click X and Y" unless "and" is inside quotes.
     unquoted = re.sub(r'["\'][^"\']*["\']', "", raw)
@@ -131,6 +148,12 @@ def parse_intent(request: str) -> ParsedIntent | None:
     if m := _TYPE_INTO.match(s):
         val = _strip_quotes(m.group(1))
         tgt = _clean_target_phrase(m.group(2))
+        if val and tgt:
+            return ParsedIntent("type_into", target_query=tgt, text_value=val)
+
+    if m := _TYPE_INTO_KO.match(s):
+        tgt = _clean_target_phrase(m.group(1))
+        val = _strip_quotes(m.group(2))
         if val and tgt:
             return ParsedIntent("type_into", target_query=tgt, text_value=val)
 
@@ -161,6 +184,31 @@ def parse_intent(request: str) -> ParsedIntent | None:
             return ParsedIntent("press", target_query=tgt)
 
     return None
+
+
+def parse_chained_intent(request: str) -> tuple[ParsedIntent, ParsedIntent] | None:
+    """Parse unambiguous single-screen 2-step compositions (type/focus + click/press)."""
+    if not isinstance(request, str):
+        return None
+    raw = request.strip()
+    if not raw or len(raw) > 240:
+        return None
+    unquoted = re.sub(r'["\'][^"\']*["\']', "", raw)
+    if _CHAIN_UNSAFE.search(unquoted):
+        return None
+
+    s = _POLITE_PREFIX.sub("", raw)
+    s = _POLITE_SUFFIX.sub("", s).strip().rstrip(".!").strip()
+    m = _CHAIN_EN.match(s) or _CHAIN_KO.match(s)
+    if not m:
+        return None
+    p1 = parse_intent(m.group("first").strip())
+    p2 = parse_intent(m.group("second").strip())
+    if p1 is None or p2 is None:
+        return None
+    if p1.kind not in ("type_into", "focus", "press") or p2.kind != "press":
+        return None
+    return (p1, p2)
 
 
 class ContextualActionBandit:
@@ -295,21 +343,14 @@ class AXActionResolver:
         ]
         return matches[0] if len(matches) == 1 else None
 
-    def resolve(
+    def _resolve_single(
         self,
-        request: str,
-        table: ElementTable | None,
+        intent: ParsedIntent,
+        table: ElementTable,
         *,
-        pointer: tuple[int, int] | None = None,
-        frame_size: tuple[int, int] | None = None,
-    ) -> ResolvedPlan | None:
-        if table is None or table.truncated or not table.elements:
-            return None
-        intent = parse_intent(request)
-        if intent is None:
-            return None
-
-        size = frame_size or (table.width, table.height)
+        pointer: tuple[int, int] | None,
+        frame_size: tuple[int, int],
+    ) -> tuple[list[str], float, float, int, tuple[float, ...]] | None:
         candidates = [(n, el) for n, el in table.elements.items() if self._eligible(intent, el)]
         if not candidates:
             return None
@@ -327,7 +368,7 @@ class AXActionResolver:
                 el,
                 duplicate_count=label_counts[key],
                 pointer=pointer,
-                frame_size=size,
+                frame_size=frame_size,
             )
             mean, _ = self.bandit.predict(feats)
             scored.append((n, el, feats, mean, sim_floor))
@@ -341,7 +382,6 @@ class AXActionResolver:
 
         best_n, best_el, best_feats, _, best_sim = scored[best_i]
         if intent.kind == "search":
-            # Unique search field in table is decisive even if its title/placeholder isn't literally "Search".
             unique_search_role = (
                 best_el.get("role") == "AXSearchField"
                 and sum(1 for _, e in candidates if e.get("role") == "AXSearchField") == 1
@@ -351,7 +391,6 @@ class AXActionResolver:
         elif best_sim < self.min_similarity:
             return None
 
-        # Duplicate exact labels without open-layer separation must defer to planner/user context.
         best_key = f"{best_el.get('role', '')}:{normalize_text(element_name(best_el))}"
         if label_counts[best_key] > 1 and not best_el.get("layer"):
             return None
@@ -370,6 +409,40 @@ class AXActionResolver:
             btn_n = self._find_search_button(table)
             lines = [f"type #{best_n} {quote(intent.text_value)}"]
             lines.append(f"press #{btn_n}" if btn_n is not None else "press return")
+        return lines, conf, margin, best_n, best_feats
+
+    def resolve(
+        self,
+        request: str,
+        table: ElementTable | None,
+        *,
+        pointer: tuple[int, int] | None = None,
+        frame_size: tuple[int, int] | None = None,
+    ) -> ResolvedPlan | None:
+        if table is None or table.truncated or not table.elements:
+            return None
+        size = frame_size or (table.width, table.height)
+        intent = parse_intent(request)
+        if intent is not None:
+            single = self._resolve_single(intent, table, pointer=pointer, frame_size=size)
+            if single is None:
+                return None
+            lines, conf, margin, best_n, best_feats = single
+            primary_intent = intent
+        else:
+            chained = parse_chained_intent(request)
+            if chained is None:
+                return None
+            r1 = self._resolve_single(chained[0], table, pointer=pointer, frame_size=size)
+            r2 = self._resolve_single(chained[1], table, pointer=pointer, frame_size=size)
+            if r1 is None or r2 is None:
+                return None
+            lines = [*r1[0], *r2[0]]
+            conf = min(r1[1], r2[1])
+            margin = min(r1[2], r2[2])
+            best_n = r1[3]
+            best_feats = r1[4]
+            primary_intent = chained[0]
 
         cmds: list[Command] = []
         for idx, line in enumerate(lines, 1):
@@ -384,5 +457,69 @@ class AXActionResolver:
             margin=margin,
             element_id=best_n,
             features=best_feats,
-            intent=intent,
+            intent=primary_intent,
         )
+
+    def observe_planner_action(
+        self,
+        request: str,
+        table: ElementTable | None,
+        cmd: Command,
+        *,
+        pointer: tuple[int, int] | None = None,
+        frame_size: tuple[int, int] | None = None,
+    ) -> bool:
+        """Teacher-student distillation: update LinUCB bandit from a verified planner AX command."""
+        if table is None or table.truncated or not table.elements:
+            return False
+        if cmd.verb not in ("el_press", "el_focus", "el_type"):
+            return False
+        target_n = cmd.args.get("el")
+        if target_n not in table.elements:
+            return False
+        target_el = table.elements[target_n]
+        if element_dialog(target_el) or (cmd.verb != "el_focus" and target_el.get("enabled") is False):
+            return False
+        if cmd.verb == "el_type" and not SafetyGate.fast_field(target_el):
+            return False
+
+        intent = parse_intent(request)
+        if intent is None:
+            kind = "press" if cmd.verb == "el_press" else ("focus" if cmd.verb == "el_focus" else "type_into")
+            intent = ParsedIntent(kind=kind, target_query=str(request or "")[:160])
+
+        candidates = [(n, el) for n, el in table.elements.items() if self._eligible(intent, el)]
+        if not any(n == target_n for n, _ in candidates):
+            return False
+
+        label_counts: dict[str, int] = {}
+        for _, el in candidates:
+            key = f"{el.get('role', '')}:{normalize_text(element_name(el))}"
+            label_counts[key] = label_counts.get(key, 0) + 1
+
+        size = frame_size or (table.width, table.height)
+        pos_feats: tuple[float, ...] | None = None
+        negatives: list[tuple[float, tuple[float, ...]]] = []
+        for n, el in candidates:
+            key = f"{el.get('role', '')}:{normalize_text(element_name(el))}"
+            feats, _ = self._features(
+                intent,
+                el,
+                duplicate_count=label_counts[key],
+                pointer=pointer,
+                frame_size=size,
+            )
+            if n == target_n:
+                pos_feats = feats
+            else:
+                mean, _ = self.bandit.predict(feats)
+                negatives.append((mean, feats))
+
+        if pos_feats is None:
+            return False
+        self.bandit.update(pos_feats, 1.0)
+        # Mild negative feedback on top-2 highest-scoring unchosen candidates so the bandit separates future pairs.
+        negatives.sort(key=lambda pair: pair[0], reverse=True)
+        for _, neg_feats in negatives[:2]:
+            self.bandit.update(neg_feats, 0.0)
+        return True

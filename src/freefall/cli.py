@@ -45,6 +45,9 @@ def _config_from_args(args) -> Config:
         "stt_language": getattr(args, "stt_language", None),
         "runs_dir": getattr(args, "runs_dir", None),
         "pointer": getattr(args, "pointer", None),
+        "compute_fastpath": getattr(args, "compute_fastpath", None),
+        "dynamic_frame_mask": getattr(args, "dynamic_frame_mask", None),
+        "cascade_threshold": getattr(args, "cascade_threshold", None),
     }
     cfg = load_config(getattr(args, "config", None), overrides)
     from .audio.stt import normalize_language
@@ -817,6 +820,10 @@ async def _run_async(args, cfg: Config) -> int:
     tasks = TaskStore(Path(cfg.data_dir) / "tasks.sqlite", session=tele.session_id)
     from .act.ax import element_chain
     from .act.focus import make_front_app
+    from .compute_store import BanditStore
+
+    bandit_store = BanditStore.in_data_dir(cfg.data_dir) if (cfg.compute_fastpath and cfg.data_dir) else None
+    bandit = bandit_store.load() if bandit_store is not None else None
 
     brain = Brain(
         provider=provider,
@@ -834,6 +841,8 @@ async def _run_async(args, cfg: Config) -> int:
         # Keyboard lines after a terminal confirmation go back to the target
         # app first (issue #236). Live only: dry-run never asks.
         front_app=make_front_app() if live else None,
+        bandit=bandit,
+        bandit_store=bandit_store,
         config=BrainConfig(
             max_turns=cfg.turns_for("drive" if live else "dry-run"),
             max_seconds=cfg.max_seconds,
@@ -1294,7 +1303,10 @@ def build_parser() -> argparse.ArgumentParser:
     r = sub.add_parser("run", help="run the agent loop")
     common(r)
     r.add_argument("--provider", help="vendor:model, e.g. openrouter:google/gemini-3.1-flash-lite")
-    r.add_argument("--decider", help="local | openai:gpt-6-luna | structured:<provider> | jev | nemotron")
+    r.add_argument(
+        "--decider",
+        help="local | compute | cascade[:<fallback>] | kev | openai:gpt-6-luna | structured:<provider> | jev | nemotron",
+    )
     r.add_argument("--text", help="task text")
     r.add_argument("--voice", action="store_true", help="listen on the microphone")
     r.add_argument("--voice-file", help="use a 16-bit WAV file as the microphone")
@@ -1314,6 +1326,24 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--no-tap", action="store_true", help="disable the input monitor (dry-run only on Windows)")
     r.add_argument(
         "--no-confirm", action="store_true", help="never ask before sending, deleting, paying or entering credentials"
+    )
+    r.add_argument(
+        "--compute-fastpath",
+        action="store_true",
+        default=None,
+        help="resolve unambiguous single/2-step AX actions locally before calling the planner",
+    )
+    r.add_argument(
+        "--dynamic-frame-mask",
+        action="store_true",
+        default=None,
+        help="suppress localized repeating animations/ads in capture change gating",
+    )
+    r.add_argument(
+        "--cascade-threshold",
+        type=float,
+        default=None,
+        help="confidence cutoff for CascadeDecider (0.0-1.0, default 0.80)",
     )
     r.add_argument("--quiet", action="store_true", help="hide mapped OS events")
     r.set_defaults(func=cmd_run)
@@ -1375,6 +1405,24 @@ def build_parser() -> argparse.ArgumentParser:
     serve.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
     serve.add_argument("--runs-dir", help="write a JSONL timing log per app session here (local only)")
     serve.add_argument("--pointer", help="pointer lane for `point` lines: dexter or dexter:ws://host:port/ws")
+    serve.add_argument(
+        "--compute-fastpath",
+        action="store_true",
+        default=None,
+        help="resolve unambiguous single/2-step AX actions locally before calling the planner",
+    )
+    serve.add_argument(
+        "--dynamic-frame-mask",
+        action="store_true",
+        default=None,
+        help="suppress localized repeating animations/ads in capture change gating",
+    )
+    serve.add_argument(
+        "--cascade-threshold",
+        type=float,
+        default=None,
+        help="confidence cutoff for CascadeDecider (0.0-1.0, default 0.80)",
+    )
     serve.set_defaults(func=cmd_serve)
     speech = sub.add_parser("speech-model", help="on-device speech-to-text: download, check or remove the model")
     speech.add_argument("action", choices=["install", "status", "remove"])

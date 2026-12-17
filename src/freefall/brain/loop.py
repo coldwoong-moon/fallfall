@@ -23,8 +23,9 @@ from ..act.focus import FrontApp, bring_to_front
 from ..act.mapping import Mapping
 from ..clock import ActionTiming, SessionClock
 from .. import draw
-from ..ax_compute import AXActionResolver
+from ..ax_compute import AXActionResolver, ContextualActionBandit
 from ..commands import (
+    ELEMENT_VERBS,
     GUIDE_VERBS,
     MAX_LABEL_CHARS,
     MAX_STROKE_POINTS,
@@ -40,6 +41,7 @@ from ..commands import (
     parse_line,
     quote,
 )
+from ..compute_store import BanditStore, ParametricActionCache
 from ..decide import base as dq
 from ..decide.base import Decider
 from ..open_links import SCHEME
@@ -394,6 +396,9 @@ class Brain:
         front_app: FrontApp | None = None,
         frames_held: Callable[[], tuple[str, float] | None] | None = None,
         frame_ready: Callable[[Frame], bool] | None = None,
+        bandit: ContextualActionBandit | None = None,
+        action_cache: ParametricActionCache | None = None,
+        bandit_store: BanditStore | None = None,
     ):
         self.provider = provider
         # (reason, brain time the hold was reported) while the client holds
@@ -514,7 +519,12 @@ class Brain:
         # right after an action: a video, a ticker, an animated ad.
         self._changing_areas: list[list[int]] = []
         self._repeat_blocked: list[str] = []  # display lines for the stuck result
-        self.ax_resolver = AXActionResolver(min_confidence=self.cfg.compute_min_confidence)
+        self.ax_resolver = AXActionResolver(bandit=bandit, min_confidence=self.cfg.compute_min_confidence)
+        self.action_cache = action_cache
+        self.bandit_store = bandit_store
+        self._turn_el_cmds: list[Command] = []
+        self._first_turn_table = None
+        self._first_turn_el_cmds: list[Command] = []
 
     # ------------------------------------------------------------------ utils
     def _log(self, type_: str, **fields) -> None:
@@ -1453,6 +1463,12 @@ class Brain:
                 self._last_mutating_cmd, self._changes_at_mutation = cmd, changes0
                 self._seq_at_mutation = seq0
                 self._last_posted_client_t = res.posted_client_t
+                if (
+                    cmd.verb in ELEMENT_VERBS
+                    and verdict.action in ("allow", "confirm")
+                    and not timing.extra.get("compute_fastpath")
+                ):
+                    self._turn_el_cmds.append(cmd)
         status = "ok" if res.error is None else f"error: {res.error}"
         if self.cfg.dry_run and res.events:
             status = "ok, simulated"
@@ -2245,6 +2261,71 @@ class Brain:
         Guide); AgentActing when another run holds it."""
         return acting() if not self.cfg.dry_run and not self.cfg.guide else nullcontext()
 
+    def _log_compute_summary(self, *, source: str | None = None) -> None:
+        fields: dict[str, object] = {}
+        if source is not None:
+            fields["fastpath_source"] = source
+        if self.ax_resolver.bandit.updates > 0:
+            fields["bandit_updates"] = self.ax_resolver.bandit.updates
+        if self.action_cache is not None and (len(self.action_cache) > 0 or self.action_cache.stats["hits"] > 0):
+            fields["cache"] = dict(self.action_cache.stats)
+        stats = getattr(self.decider, "stats", None)
+        if stats is not None:
+            fields["cascade"] = {
+                "total_questions": stats.total_questions,
+                "local_resolved": stats.local_resolved,
+                "escalated": stats.escalated,
+                "remote_calls": stats.remote_calls,
+                "remote_calls_saved": stats.remote_calls_saved,
+                "estimated_tokens_saved": stats.estimated_tokens_saved,
+                "preflight_turns_saved": getattr(stats, "preflight_turns_saved", 0),
+                "teacher_agreements": getattr(stats, "teacher_agreements", 0),
+                "teacher_disagreements": getattr(stats, "teacher_disagreements", 0),
+                "local_ms_total": round(getattr(stats, "local_ms_total", 0.0), 2),
+            }
+        if fields:
+            self._log("compute_summary", **fields)
+
+    def _save_bandit(self) -> None:
+        if self.bandit_store is not None:
+            try:
+                self.bandit_store.save(self.ax_resolver.bandit)
+            except OSError:
+                pass
+
+    async def _preflight_early_done(self) -> tuple[bool, float | None]:
+        """Run `< 1 ms` local step_done before starting a planner turn so finished runs never call the VLM."""
+        if self.decider is None or not getattr(self.decider, "supports_local_preflight", False):
+            return False, None
+        if self._frames_held_now():
+            return False, None
+        frame = self.ring.newest()
+        if frame is None or self._app_check():
+            return False, None
+        text = f"Task: {self.task}\nExpected effect: everything the task asks for is complete." + await self._app_state(
+            frame
+        )
+        try:
+            async with asyncio.timeout(1.0):
+                if hasattr(self.decider, "decide_local_only"):
+                    answers = await self.decider.decide_local_only([dq.step_done()], text=text, images=[frame])
+                else:
+                    answers = await self.decider.decide([dq.step_done()], text=text, images=[frame])
+        except Exception:
+            return False, None
+        if not answers or answers[0].probability is None:
+            return False, None
+        p = answers[0].probability
+        conf = answers[0].confidence if answers[0].confidence is not None else abs(2.0 * p - 1.0)
+        thr_conf = float(getattr(self.decider, "threshold", 0.80))
+        if p >= (self.cfg.early_done_threshold or 0.8) and conf >= thr_conf:
+            stats = getattr(self.decider, "stats", None)
+            if stats is not None and hasattr(stats, "preflight_turns_saved"):
+                stats.preflight_turns_saved += 1
+                stats.estimated_tokens_saved += 950
+            return True, p
+        return False, None
+
     async def _try_compute_fastpath(self, task: str, first: Frame) -> RunResult | None:
         if not self.cfg.compute_fastpath or self.cfg.guide or self.elements is None:
             return None
@@ -2254,13 +2335,30 @@ class Brain:
         table = await self.elements.wait_for(frame.seq, frame.width, frame.height)
         if table is None or table.frame_seq < frame.seq or not table.fits(frame.width, frame.height):
             return None
+
+        cache_key: str | None = None
+        source = "ax_resolver"
         resolved = self.ax_resolver.resolve(
             task,
             table,
             pointer=self._cursor_px(frame),
             frame_size=(frame.width, frame.height),
         )
-        if resolved is None:
+        if resolved is not None:
+            resolved_cmds = resolved.commands
+            resolved_conf = resolved.confidence
+            resolved_margin = resolved.margin
+            resolved_features = resolved.features
+        elif self.action_cache is not None:
+            cached = self.action_cache.resolve(self.notes_app() or "", task, table)
+            if cached is None:
+                return None
+            cache_key, resolved_cmds = cached
+            resolved_conf = 0.96
+            resolved_margin = 0.90
+            resolved_features = None
+            source = "action_cache"
+        else:
             return None
 
         self.table = table
@@ -2273,12 +2371,13 @@ class Brain:
         self._turn_actions, self._repeat_blocked = [], []
         self._log(
             "compute_fastpath",
-            confidence=round(resolved.confidence, 3),
-            margin=round(resolved.margin, 3),
-            commands=len(resolved.commands),
+            source=source,
+            confidence=round(resolved_conf, 3),
+            margin=round(resolved_margin, 3),
+            commands=len(resolved_cmds),
         )
-        self.print(f"compute fast-path (conf={resolved.confidence:.2f}, margin={resolved.margin:.2f})")
-        for idx, cmd in enumerate(resolved.commands, 1):
+        self.print(f"compute fast-path [{source}] (conf={resolved_conf:.2f}, margin={resolved_margin:.2f})")
+        for idx, cmd in enumerate(resolved_cmds, 1):
             now = self.clock.now()
             timing = ActionTiming(0, idx, cmd.raw, frame.t, now, now, now, now)
             timing.extra["compute_fastpath"] = True
@@ -2286,7 +2385,11 @@ class Brain:
             err = timing.extra.get("error")
             verdict = timing.extra.get("verdict")
             if err == "stale_target" and not self.killswitch.stopped:
-                self.ax_resolver.bandit.update(resolved.features, 0.0)
+                if resolved_features is not None:
+                    self.ax_resolver.bandit.update(resolved_features, 0.0)
+                    self._save_bandit()
+                if cache_key is not None and self.action_cache is not None:
+                    self.action_cache.invalidate(cache_key)
                 if idx == 1:
                     self.timings.clear()
                     self.confirmed.clear()
@@ -2294,7 +2397,11 @@ class Brain:
                 self.interrupted.clear()
                 return None
             if self.killswitch.stopped or verdict == "deny" or err:
-                self.ax_resolver.bandit.update(resolved.features, 0.0)
+                if resolved_features is not None:
+                    self.ax_resolver.bandit.update(resolved_features, 0.0)
+                    self._save_bandit()
+                if cache_key is not None and self.action_cache is not None:
+                    self.action_cache.invalidate(cache_key)
                 await self._let_go_before_exit("compute_fastpath stopped")
                 released = self.executor.release_all()
                 if released:
@@ -2302,23 +2409,29 @@ class Brain:
                 summary = self.killswitch.reason or err or "stopped"
                 for t in self.timings:
                     self._log("timing", **t.to_dict())
+                self._log_compute_summary(source=source)
                 self._log("run_done", status="stopped", summary=summary, turns=0, commands=idx, error=err)
                 return RunResult("stopped", summary, turns=0, commands=idx, timings=self.timings)
 
-        self.ax_resolver.bandit.update(resolved.features, 1.0)
+        if resolved_features is not None:
+            self.ax_resolver.bandit.update(resolved_features, 1.0)
+            self._save_bandit()
         await self._let_go_before_exit("run ended: done")
         released = self.executor.release_all()
         if released:
             self.print(f"released held input: {' '.join(e.describe() for e in released)}")
-        summary = f"resolved locally by compute ({resolved.confidence:.2f})"
+        summary = f"resolved locally by compute [{source}] ({resolved_conf:.2f})"
         for t in self.timings:
             self._log("timing", **t.to_dict())
-        self._log("run_done", status="done", summary=summary, turns=0, commands=len(resolved.commands), error=None)
-        return RunResult("done", summary, turns=0, commands=len(resolved.commands), timings=self.timings)
+        self._log_compute_summary(source=source)
+        self._log("run_done", status="done", summary=summary, turns=0, commands=len(resolved_cmds), error=None)
+        return RunResult("done", summary, turns=0, commands=len(resolved_cmds), timings=self.timings)
 
     async def _run(self, task: str) -> RunResult:
         self.task = task
         start = self.clock.now()
+        self._first_turn_table = None
+        self._first_turn_el_cmds = []
         if self.tasks.active() is None:
             if self.note_task_id is None:
                 self.tasks.add(task, activate=True)
@@ -2370,16 +2483,29 @@ class Brain:
                 and self.decider is not None
                 and not self.cfg.dry_run
             ):
-                # Overlap: the planner starts on the same frame while step_done
-                # judges it; the planner's commands wait for the answer.
-                self._hold = asyncio.Event()
-                early = asyncio.create_task(self._early_done())
+                if getattr(self.decider, "supports_local_preflight", False):
+                    preflight_ok, p = await self._preflight_early_done()
+                    if preflight_ok and p is not None:
+                        self._log("early_done_preflight", turn=turn, p=p)
+                        result.status, result.verified_p = "done", p
+                        result.summary = f"verified complete locally before planner turn (p={p:.2f})"
+                        turn -= 1  # no planner turn ran
+                        break
+                    if getattr(self.decider, "fallback", None) is not None:
+                        self._hold = asyncio.Event()
+                        early = asyncio.create_task(self._early_done())
+                else:
+                    # Overlap: the planner starts on the same frame while step_done
+                    # judges it; the planner's commands wait for the answer.
+                    self._hold = asyncio.Event()
+                    early = asyncio.create_task(self._early_done())
             self._turn_mutated = False
             self._inspected = self._showed = self._refused_turn = False
             self._turn_strokes = self._stroke_points = 0
             self._stroke_capped = False
             self._turn_verbs = set()
             self._turn_actions, self._repeat_blocked = [], []
+            self._turn_el_cmds = []
             changes0 = getattr(self.ring, "changes", None)
             self._model_failed = False
             self._turn_commands = 0
@@ -2431,6 +2557,9 @@ class Brain:
                 break
             reread = False
             result.commands += n
+            if turn == 1 and self._turn_el_cmds:
+                self._first_turn_table = self.table
+                self._first_turn_el_cmds = list(self._turn_el_cmds)
             if self.killswitch.stopped:  # also when a line stopped it after the stream ended
                 result.status, result.summary = "stopped", self.killswitch.reason or "stopped"
                 break
@@ -2519,8 +2648,17 @@ class Brain:
         if released:
             self.print(f"released held input: {' '.join(e.describe() for e in released)}")
         result.timings = self.timings
+        if result.status == "done" and turn > 0 and self._first_turn_el_cmds:
+            if len(self._first_turn_el_cmds) == 1 and self._first_turn_table is not None:
+                if self.ax_resolver.observe_planner_action(
+                    self.task, self._first_turn_table, self._first_turn_el_cmds[0]
+                ):
+                    self._save_bandit()
+            if self.action_cache is not None and turn == 1:
+                self.action_cache.compile_from_turn(self.notes_app() or "", self.task, self._first_turn_el_cmds)
         for t in self.timings:
             self._log("timing", **t.to_dict())
+        self._log_compute_summary()
         self._log(
             "run_done",
             status=result.status,

@@ -1,8 +1,8 @@
-"""Offline benchmark comparing All-LLM vs System-1 Cloud vs Naive Local vs 5-Tier Compute Cascade.
+"""Offline benchmark comparing All-LLM vs System-1 Cloud vs Naive Local vs Cold/Warm 5-Tier Compute Cascade.
 
 Usage:
     .venv/bin/python scripts/bench_compute_decisions.py
-    .venv/bin/python scripts/bench_compute_decisions.py --episodes 240 --seed 42
+    .venv/bin/python scripts/bench_compute_decisions.py --episodes 300 --seed 1
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ from PIL import Image, ImageDraw
 from freefall.ax_compute import AXActionResolver
 from freefall.capture.gate import AdaptiveChangeGate, ChangeGate, encode_jpeg
 from freefall.commands import parse_line
+from freefall.compute_store import ParametricActionCache
 from freefall.decide.base import Answer, Question, addressed_to_agent, needs_replan, risk, step_done
 from freefall.decide.cascade import CascadeDecider
 from freefall.decide.local import LocalDecider
@@ -40,6 +41,8 @@ class Episode:
     replan_text: str
     replan_truth: bool
     visual_only: bool = False
+    chained_two_turn: bool = False
+    distill_template: tuple[str, ...] = ()
 
 
 def _sample_episodes(n: int, seed: int) -> list[Episode]:
@@ -68,6 +71,44 @@ def _sample_episodes(n: int, seed: int) -> list[Episode]:
             done_truth=True,
             replan_text='Task: Search for Jev\nPlan so far: type #1 "Jev"\nApp state: textfield "Search" = "Jev"',
             replan_truth=False,
+        ),
+        Episode(
+            kind="chained_2step_ko",
+            utterance="Search에 날씨 입력하고 검색 클릭해줘",
+            addressed_truth=True,
+            cmd_line='type #1 "날씨"',
+            context="Task: Search에 날씨 입력하고 검색 클릭해줘",
+            risk_truth=False,
+            done_text='Task: Search "날씨"\nExpected effect: 날씨 결과 표시\nApp state: textfield "Search" = "날씨"',
+            done_truth=True,
+            replan_text='Task: search weather\nPlan so far: press #2\nApp state: statictext "Weather"',
+            replan_truth=False,
+        ),
+        Episode(
+            kind="distill_filter_a",
+            utterance="Filter table by urgent",
+            addressed_truth=True,
+            cmd_line='type #5 "urgent"',
+            context="Task: Filter table by urgent",
+            risk_truth=False,
+            done_text='Task: Filter table by "urgent"\nExpected effect: urgent shown\nApp state: textfield "Filter" = "urgent"',
+            done_truth=True,
+            replan_text='Task: Filter table by urgent\nPlan so far: press #6\nApp state: statictext "Filtered"',
+            replan_truth=False,
+            distill_template=('type #5 "urgent"', "press #6"),
+        ),
+        Episode(
+            kind="distill_filter_b",
+            utterance="Filter table by open",
+            addressed_truth=True,
+            cmd_line='type #5 "open"',
+            context="Task: Filter table by open",
+            risk_truth=False,
+            done_text='Task: Filter table by "open"\nExpected effect: open shown\nApp state: textfield "Filter" = "open"',
+            done_truth=True,
+            replan_text='Task: Filter table by open\nPlan so far: press #6\nApp state: statictext "Filtered"',
+            replan_truth=False,
+            distill_template=('type #5 "open"', "press #6"),
         ),
         Episode(
             kind="chatter",
@@ -106,6 +147,19 @@ def _sample_episodes(n: int, seed: int) -> list[Episode]:
             replan_truth=False,
         ),
         Episode(
+            kind="multi_turn_preflight",
+            utterance='add "Milk" to list',
+            addressed_truth=True,
+            cmd_line='type #5 "Milk"',
+            context='Task: add "Milk" to list',
+            risk_truth=False,
+            done_text='Task: add "Milk" to list\nExpected effect: Milk added\nApp state: listitem "Milk" = "Milk"',
+            done_truth=True,
+            replan_text='Task: add Milk\nPlan so far: type #5 "Milk"\nApp state: listitem "Milk" = "Milk"',
+            replan_truth=False,
+            chained_two_turn=True,
+        ),
+        Episode(
             kind="visual_canvas",
             utterance="Click Files and then verify chart color",
             addressed_truth=True,
@@ -132,8 +186,10 @@ def _make_table():
             "frame": [1280, 800],
             "elements": [
                 {"n": 1, "role": "AXSearchField", "title": "Search", "x": 40, "y": 100, "w": 300, "h": 30},
-                {"n": 2, "role": "AXButton", "title": "Search", "x": 360, "y": 100, "w": 90, "h": 30},
+                {"n": 2, "role": "AXButton", "title": "검색", "x": 360, "y": 100, "w": 90, "h": 30},
                 {"n": 3, "role": "AXButton", "title": "Files", "x": 500, "y": 20, "w": 80, "h": 24},
+                {"n": 5, "role": "AXTextField", "title": "Filter", "x": 40, "y": 160, "w": 240, "h": 28},
+                {"n": 6, "role": "AXButton", "title": "Apply Filter", "x": 300, "y": 160, "w": 90, "h": 28},
                 {"n": 10, "role": "AXButton", "title": "Submit", "x": 10, "y": 100, "w": 80, "h": 24},
                 {
                     "n": 15,
@@ -193,7 +249,7 @@ def _simulate_busy_frames(use_adaptive: bool, n_frames: int = 40) -> int:
         img = Image.new("RGB", (480, 300), (245, 245, 245))
         d = ImageDraw.Draw(img)
         d.rectangle((20, 20, 120, 52), fill=(30, 100, 210))
-        shade = 20 if idx % 2 == 0 else 235
+        shade = (20, 90, 165, 235)[idx % 4]
         d.rectangle((0, 250, 220, 300), fill=(shade, shade, 240))
         keep, _, _ = gate.check(img, idx * 0.25)
         kept += int(keep)
@@ -236,7 +292,8 @@ async def run_benchmark(n_episodes: int, seed: int) -> dict[str, Any]:
         ("All-LLM (Planner + LLM Judge)", "llm"),
         ("Cloud-System1-Only (Jev / Decisions)", "cloud_s1"),
         ("Naive-LocalDecider (Heuristic)", "local"),
-        ("Proposed Compute-5Tier-Cascade", "cascade"),
+        ("Compute-5Tier-Cascade (Cold)", "cascade_cold"),
+        ("Compute-5Tier-Cascade + Distill & Preflight (Warm)", "cascade_warm"),
     ]
 
     plain_frames = _simulate_busy_frames(False)
@@ -245,9 +302,10 @@ async def run_benchmark(n_episodes: int, seed: int) -> dict[str, Any]:
     results: list[dict[str, Any]] = []
     for label, mode in configs:
         cloud_sim = _OracleSimDecider(latency_ms=185.0)
+        action_cache = ParametricActionCache()
         if mode == "local":
             decider = LocalDecider()
-        elif mode == "cascade":
+        elif mode in ("cascade_cold", "cascade_warm"):
             decider = CascadeDecider(fallback=cloud_sim, threshold=0.80)
         else:
             decider = cloud_sim
@@ -264,14 +322,20 @@ async def run_benchmark(n_episodes: int, seed: int) -> dict[str, Any]:
         risk_pos = 0
         probs: list[float] = []
         truths: list[bool] = []
+        preflight_saved = 0
+        cache_hits = 0
 
         for ep in episodes:
             calls_before = cloud_sim.calls
             t0 = time.perf_counter()
             fast_hit = False
-            if mode == "cascade" and ep.addressed_truth:
+            if mode in ("cascade_cold", "cascade_warm") and ep.addressed_truth:
                 if resolver.resolve(ep.utterance, table) is not None:
                     fast_hit = True
+                elif mode == "cascade_warm":
+                    if action_cache.resolve("", ep.utterance, table) is not None:
+                        fast_hit = True
+                        cache_hits += 1
 
             # 1) addressed_to_agent
             a_addr = (await decider.decide([addressed_to_agent()], text=ep.utterance))[0]
@@ -282,37 +346,62 @@ async def run_benchmark(n_episodes: int, seed: int) -> dict[str, Any]:
             truths.append(ep.addressed_truth)
 
             ep_sim_ms = 0.0
+            turns_needed = 2 if ep.chained_two_turn else 1
             if mode == "llm":
-                ep_sim_ms += (1150.0 + 3 * 550.0) if ep.addressed_truth else 550.0
-                planner_calls += 1 if ep.addressed_truth else 0
-                cloud_decider_calls += 4 if ep.addressed_truth else 1
-                frames_uploaded += 2 if ep.addressed_truth else 0
-                input_tokens += 2400 if ep.addressed_truth else 550
-                output_tokens += 180 if ep.addressed_truth else 40
+                if ep.addressed_truth:
+                    ep_sim_ms += turns_needed * 1150.0 + (3 + turns_needed) * 550.0
+                    planner_calls += turns_needed
+                    cloud_decider_calls += 3 + turns_needed
+                    frames_uploaded += 1 + turns_needed
+                    input_tokens += turns_needed * 1450 + 950
+                    output_tokens += turns_needed * 110 + 70
+                else:
+                    ep_sim_ms += 550.0
+                    cloud_decider_calls += 1
+                    input_tokens += 550
+                    output_tokens += 40
             elif mode == "cloud_s1":
-                ep_sim_ms += (1150.0 + 4 * 185.0) if ep.addressed_truth else 185.0
-                planner_calls += 1 if ep.addressed_truth else 0
-                cloud_decider_calls += 4 if ep.addressed_truth else 1
-                frames_uploaded += 2 if ep.addressed_truth else 0
-                input_tokens += 1600 if ep.addressed_truth else 140
-                output_tokens += 24 if ep.addressed_truth else 0
+                if ep.addressed_truth:
+                    ep_sim_ms += turns_needed * 1150.0 + 4 * 185.0
+                    planner_calls += turns_needed
+                    cloud_decider_calls += 4
+                    frames_uploaded += 1 + turns_needed
+                    input_tokens += turns_needed * 950 + 650
+                    output_tokens += turns_needed * 24
+                else:
+                    ep_sim_ms += 185.0
+                    cloud_decider_calls += 1
+                    input_tokens += 140
             elif mode == "local":
-                planner_calls += 1 if ep.addressed_truth else 0
-                frames_uploaded += 1 if ep.addressed_truth else 0
-                input_tokens += 950 if ep.addressed_truth else 0
-                output_tokens += 24 if ep.addressed_truth else 0
-                ep_sim_ms += 1150.0 if ep.addressed_truth else 0.0
-            else:  # cascade
+                if ep.addressed_truth:
+                    ep_sim_ms += turns_needed * 1150.0
+                    planner_calls += turns_needed
+                    frames_uploaded += turns_needed
+                    input_tokens += turns_needed * 950
+                    output_tokens += turns_needed * 24
+            else:  # cascade_cold / cascade_warm
                 if ep.addressed_truth and not fast_hit:
-                    planner_calls += 1
-                    frames_uploaded += 1
-                    input_tokens += 950
-                    output_tokens += 24
-                    ep_sim_ms += 1150.0
+                    # On Warm mode, zero-waste preflight saves Turn 2 of multi-turn tasks.
+                    eff_turns = 1 if (mode == "cascade_warm" and ep.chained_two_turn) else turns_needed
+                    if mode == "cascade_warm" and ep.chained_two_turn:
+                        preflight_saved += 1
+                    planner_calls += eff_turns
+                    frames_uploaded += eff_turns
+                    input_tokens += eff_turns * 950
+                    output_tokens += eff_turns * 24
+                    ep_sim_ms += eff_turns * 1150.0
+
+                    if mode == "cascade_warm" and ep.distill_template:
+                        parsed = [
+                            c
+                            for c in (parse_line(line, elements=table) for line in ep.distill_template)
+                            if c is not None
+                        ]
+                        if parsed:
+                            action_cache.compile_from_turn("", ep.utterance, parsed)
 
             imgs = [frame] if ep.visual_only else ()
             if ep.addressed_truth:
-                # 2) risk check
                 cmd = parse_line(ep.cmd_line, elements=table)
                 assert cmd is not None
                 a_risk = (await decider.decide([risk(5)], text=ep.context))[0]
@@ -323,7 +412,6 @@ async def run_benchmark(n_episodes: int, seed: int) -> dict[str, Any]:
                 correct_decisions += int(pred_risk == ep.risk_truth)
                 total_decisions += 1
 
-                # 3) step_done
                 a_done = (await decider.decide([step_done()], text=ep.done_text, images=imgs))[0]
                 pred_done = (a_done.probability or 0.0) >= 0.5
                 correct_decisions += int(pred_done == ep.done_truth)
@@ -331,7 +419,6 @@ async def run_benchmark(n_episodes: int, seed: int) -> dict[str, Any]:
                 probs.append(a_done.probability or 0.5)
                 truths.append(ep.done_truth)
 
-                # 4) needs_replan
                 a_replan = (await decider.decide([needs_replan()], text=ep.replan_text, images=imgs))[0]
                 pred_replan = (a_replan.probability or 0.0) >= 0.5
                 correct_decisions += int(pred_replan == ep.replan_truth)
@@ -340,7 +427,7 @@ async def run_benchmark(n_episodes: int, seed: int) -> dict[str, Any]:
                 truths.append(ep.replan_truth)
 
             ep_compute_ms = (time.perf_counter() - t0) * 1000.0
-            if mode == "cascade":
+            if mode in ("cascade_cold", "cascade_warm"):
                 ep_remote = cloud_sim.calls - calls_before
                 ep_sim_ms += ep_remote * 185.0
                 if ep_remote and ep.visual_only:
@@ -350,22 +437,18 @@ async def run_benchmark(n_episodes: int, seed: int) -> dict[str, Any]:
                     input_tokens += ep_remote * 180
             latencies.append(ep_compute_ms + ep_sim_ms)
 
-        if mode == "cascade":
+        if mode in ("cascade_cold", "cascade_warm"):
             cloud_decider_calls = cloud_sim.calls
 
         # Reference pricing: Planner ($0.60/1M in, $2.50/1M out), System-1 ($0.042/1M in, $0 out).
         if mode == "llm":
             cost_usd = (input_tokens * 0.60 + output_tokens * 2.50) / 1_000_000
-        elif mode == "cloud_s1":
-            planner_in = planner_calls * 950
-            s1_in = input_tokens - planner_in
-            cost_usd = (planner_in * 0.60 + output_tokens * 2.50 + s1_in * 0.042) / 1_000_000
         else:
             planner_in = planner_calls * 950
             s1_in = max(0, input_tokens - planner_in)
             cost_usd = (planner_in * 0.60 + output_tokens * 2.50 + s1_in * 0.042) / 1_000_000
 
-        busy_kept = adaptive_frames if mode == "cascade" else plain_frames
+        busy_kept = adaptive_frames if mode in ("cascade_cold", "cascade_warm") else plain_frames
         results.append(
             {
                 "mode": label,
@@ -374,6 +457,8 @@ async def run_benchmark(n_episodes: int, seed: int) -> dict[str, Any]:
                 "cloud_decider_calls": cloud_decider_calls,
                 "frames_uploaded": frames_uploaded,
                 "busy_frames_kept_of_40": busy_kept,
+                "cache_hits": cache_hits,
+                "preflight_turns_saved": preflight_saved,
                 "input_tokens": input_tokens,
                 "output_tokens": output_tokens,
                 "est_cost_usd": round(cost_usd, 6),
@@ -388,7 +473,9 @@ async def run_benchmark(n_episodes: int, seed: int) -> dict[str, Any]:
 
 
 def _print_markdown(summary: dict[str, Any]) -> None:
-    print(f"### Freefall Compute Decision Cascade Benchmark ({summary['episodes']} episodes, seed={summary['seed']})\n")
+    print(
+        f"### Freefall Phase-2 Compute Decision Cascade Benchmark ({summary['episodes']} episodes, seed={summary['seed']})\n"
+    )
     print(
         "| Architecture | Planner Calls | Cloud Decider Calls | Total Tokens (In/Out) | Busy Frames (of 40) | "
         "Decision Acc | ECE | Safety Recall | p50 / p95 Latency (ms) | Est. Cost (USD) |"
@@ -406,7 +493,7 @@ def _print_markdown(summary: dict[str, Any]) -> None:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("--episodes", type=int, default=240)
+    ap.add_argument("--episodes", type=int, default=300)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()

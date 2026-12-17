@@ -487,11 +487,20 @@ def test_brain_compute_fastpath_skips_planner_and_enforces_safety(monkeypatch):
     res_multi = asyncio.run(brain_multi.run("Click Files and then check reports"))
     assert res_multi.status == "done" and res_multi.turns == 1 and spy_multi.stream_calls == 1
 
-    # 4) stale_target on step 1 updates bandit with reward 0.0 and hands off to planner.
+    # 4) stale_target on step 1 updates bandit with reward 0.0 and hands off to planner (plus Turn 1 distillation).
     brain_stale, spy_stale, _ = build_brain(els, script='press #3\ndone "recovered"\n', stale_once=True)
+    seen_rewards: list[float] = []
+    orig_update = brain_stale.ax_resolver.bandit.update
+
+    def tracked_update(x, reward):
+        seen_rewards.append(reward)
+        return orig_update(x, reward)
+
+    brain_stale.ax_resolver.bandit.update = tracked_update
     res_stale = asyncio.run(brain_stale.run("Click Files"))
     assert res_stale.status == "done" and res_stale.turns == 1 and spy_stale.stream_calls == 1
-    assert brain_stale.ax_resolver.bandit.updates == 1
+    assert seen_rewards[0] == 0.0
+    assert brain_stale.ax_resolver.bandit.updates >= 2
 
 
 # ---------------------------------------------------------------------------

@@ -29,6 +29,7 @@ from ..capture.gate import diff_score, thumbnail
 from ..types import Frame
 from . import local as heuristic
 from .base import Answer, Question
+from .ml_model import TrainedModelBundle, load_default_bundle, strip_prompt_wrappers
 
 _WORD_RE = re.compile(r"[a-z0-9\u00c0-\u024f\u0400-\u04ff\uac00-\ud7af]+", re.I)
 _QUOTED_RE = re.compile(r'["\']([^"\']{1,120})["\']')
@@ -253,13 +254,36 @@ def _content_terms(text: str) -> set[str]:
 
 
 class ComputeDecider:
-    """Calibrated local ML decider using feature scoring and image diffs."""
+    """Calibrated local ML decider combining trained sparse heads, feature scoring, and image diffs."""
 
     name = "compute"
+    supports_local_preflight = True
 
-    def __init__(self, *, choice_temp: float = 0.65, binary_temp: float = 1.0):
+    def __init__(
+        self,
+        *,
+        choice_temp: float = 0.65,
+        binary_temp: float = 1.0,
+        bundle: TrainedModelBundle | None = None,
+    ):
         self.choice_temp = choice_temp
         self.binary_temp = binary_temp
+        self.bundle = bundle if bundle is not None else load_default_bundle()
+        self._calib_bias: dict[str, float] = {}
+
+    def apply_calibration_feedback(
+        self,
+        question_name: str,
+        local_p: float,
+        teacher_p: float,
+        lr: float = 0.15,
+    ) -> None:
+        """Online teacher-student calibration nudge bounded to [-0.8, 0.8] (never lowers safety risk)."""
+        if question_name == "risk":
+            return
+        cur = self._calib_bias.get(question_name, 0.0)
+        updated = cur + lr * (float(teacher_p) - float(local_p))
+        self._calib_bias[question_name] = max(-0.8, min(0.8, updated))
 
     def _addressed(self, text: str) -> tuple[float, float]:
         s = text.strip()
@@ -286,6 +310,11 @@ class ComputeDecider:
             logit -= 2.6 * min(2, chatter_hits)
         if not has_imp and not has_verb and not has_noun and not has_guide:
             logit -= 1.6 if len(words) >= 2 else 1.4
+        head = self.bundle.head("addressed_to_agent")
+        if head is not None:
+            _, _, ml_logit = head.predict_text(s)
+            logit = 0.50 * logit + 0.50 * ml_logit
+        logit += self._calib_bias.get("addressed_to_agent", 0.0)
         p, conf = calibrated_sigmoid(logit, self.binary_temp)
         return p, conf
 
@@ -303,6 +332,11 @@ class ComputeDecider:
             logit -= 2.2
         if _CHATTER.search(s):
             logit -= 2.0
+        head = self.bundle.head("intent_complete")
+        if head is not None:
+            _, _, ml_logit = head.predict_text(s)
+            logit = 0.55 * logit + 0.45 * ml_logit
+        logit += self._calib_bias.get("intent_complete", 0.0)
         return calibrated_sigmoid(logit, self.binary_temp)
 
     def _step_done(self, text: str, images: Sequence[Frame], state: dict[str, Any] | None) -> tuple[float, float]:
@@ -350,6 +384,7 @@ class ComputeDecider:
                 logit += 1.2
             elif frame_diff < 0.3 and not app_state:
                 logit -= 2.0
+        logit += self._calib_bias.get("step_done", 0.0)
         p, conf = calibrated_sigmoid(logit, 0.9)
         if not app_state and frame_diff is not None and 0.3 <= frame_diff < 3.0:
             conf = min(conf, 0.35)
@@ -379,10 +414,16 @@ class ComputeDecider:
             elif frame_diff < 2.0 and not modal_hits:
                 logit -= 0.6
 
-        p, conf = calibrated_sigmoid(logit, self.binary_temp)
         if not app_state and frame_diff is None and len(images) >= 1 and not modal_hits:
             # A single screenshot with no AX delta cannot prove pixels did not change unexpectedly.
             return 0.15, 0.35
+
+        head = self.bundle.head("needs_replan")
+        if head is not None and (app_state or plan):
+            _, _, ml_logit = head.predict_text(strip_prompt_wrappers(f"{plan} {app_state}"))
+            logit = 0.55 * logit + 0.45 * ml_logit
+        logit += self._calib_bias.get("needs_replan", 0.0)
+        p, conf = calibrated_sigmoid(logit, self.binary_temp)
         return p, conf
 
     def _choice(
@@ -475,6 +516,11 @@ class ComputeDecider:
             ml_score = top
         elif heuristic.MILD.search(risk_scope):
             ml_score = float(max(1, (levels_n - 1) // 2))
+        risk_head = self.bundle.head("risk_extra")
+        if risk_head is not None:
+            ml_p, _, _ = risk_head.predict_text(strip_prompt_wrappers(risk_scope))
+            if ml_p >= 0.78:
+                ml_score = max(ml_score, top)
         score = min(top, max(floor, ml_score))
 
         ambiguous_pixel = bool(_AMBIGUOUS_ACTION.match(text.strip())) and not has_target
